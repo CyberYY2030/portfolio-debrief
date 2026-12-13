@@ -27,6 +27,22 @@ class UserError(Exception):
     pass
 
 
+WORKBOOK_MESSAGES = {
+    'invalid': '不是有效的 Excel 导出（可能是 0 字节或格式不对），请从 OMS 重新导出这一份。',
+    'version': '是旧版 .xls，请从 OMS 重新导出 Excel 97-2003 或 .xlsx 文件。',
+    'encrypted': '已加密，请从 OMS 重新导出未加密的文件。',
+    'sheets': '必须只有一个工作表，请从 OMS 重新导出这一份。',
+    'cell': '里有公式格或其他不支持的单元格，请从 OMS 重新导出，不要在 Excel 里改过再保存。',
+    'security': '的证券代码必须保存为文本，请从 OMS 重新导出这一份。',
+    'shared': '的共享字符串无效，请从 OMS 重新导出这一份。',
+    'non_finite': '里有非有限数值，请从 OMS 重新导出这一份。',
+    'header_missing': '没有表头，请从 OMS 重新导出这一份。',
+    'header_layout': '的表头排列无效，请从 OMS 重新导出这一份。',
+    'header_names': '的表头必须是互不重复的非空文本，请从 OMS 重新导出这一份。',
+    'cell_reference': '的单元格位置无效，请从 OMS 重新导出这一份。',
+}
+
+
 def validate(source, output):
     source, output = source.resolve(), output.resolve()
     if any(ch in str(output) for ch in '[]'):
@@ -35,9 +51,11 @@ def validate(source, output):
         raise UserError('找不到原始导出文件夹。请使用「更改目录」选择当前目录。')
     if output == source or output in source.parents or source in output.parents:
         raise UserError('输入与输出必须是分开的文件夹，不能相同或互相包含。')
-    missing = [name for name in daily.od.FILES.values() if not (source / name).is_file()]
-    if missing:
-        raise UserError('原始导出文件夹缺少：' + '、'.join(missing))
+    try:
+        daily.od.export_files(source)
+    except daily.od.MissingExportFiles as error:
+        missing = [f'{Path(name).stem}（.xls 或 .xlsx）' for name in error.filenames]
+        raise UserError('原始导出文件夹缺少：' + '、'.join(missing)) from error
     if output.exists() and not output.is_dir():
         raise UserError('输出位置必须是文件夹。')
 
@@ -263,12 +281,21 @@ def main():
     args = parser.parse_args()
     try:
         desktop(Path(os.environ['LOCALAPPDATA']) / 'TradingDecisionLedger' / 'settings.json', args.setup)
+    except daily.od.MissingRequiredColumns as err:
+        notice(f'{err.filename} 缺少必需列：' + '、'.join(err.columns), 0x10)
+        return 1
+    except daily.od.WorkbookError as err:
+        if err.reason == 'duplicate':
+            detail = f'《{err.filename}.xlsx》和《{err.filename}.xls》同时存在，请只保留其中一份。'
+        else:
+            detail = f'《{err.filename}》{WORKBOOK_MESSAGES[err.reason]}'
+        notice(detail, 0x10)
+        return 1
     except Exception as err:
         known = {'all products rejected': '全部产品数据未通过校验。',
                  'invalid ledger marker': '每日账本目录不是本工具建立的有效账本。',
                  'archived export hash mismatch': '历史导出校验失败，请检查或恢复账本备份。',
                  'holding and fill dates differ': '持仓与成交的估值日不一致。',
-                 'missing required columns in 资产查询.xlsx': '资产查询表缺少必需列。',
                  'output path too long': '输出路径过长，请使用较短的本机目录。'}
         detail = str(err) if isinstance(err, UserError) else known.get(str(err))
         if not detail:

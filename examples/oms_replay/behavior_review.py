@@ -231,10 +231,16 @@ def loss_fact(result, symbol, states):
 
 def row_losses(result, w):
     lines = result['rules']['loss']; items = []; brief = 0
+    has_suspension = False
     symbols = sorted({s['object'] for s in result['timeline'] if s['rule'] == 'loss'})
     for symbol in symbols:
         candidates = [states for states in episodes(result, symbol, 'loss') if states[-1]['date'] > w['base']]
-        mature = [states for states in candidates if len(states)-1 >= AFTER_DAYS]
+        # DATA_CONTRACT.md, “停牌”: days without a suspension flag also count as tradable.
+        suspended_counts = [sum(symbol in result['days'][state['date']].get('suspended', ())
+                                for state in states[1:]) for states in candidates]
+        has_suspension = has_suspension or any(suspended_counts)
+        mature = [states for states, suspended_days in zip(candidates, suspended_counts)
+                  if len(states) - 1 - suspended_days >= AFTER_DAYS]
         if mature:
             measured = [loss_fact(result, symbol, states) for states in mature]
             items.append(max(measured, key=lambda item: (
@@ -243,11 +249,12 @@ def row_losses(result, w):
         elif candidates:
             brief += 1
     facts = dict(items=items, brief=brief)
+    note = '；停牌日不计入天数' if has_suspension else ''
     if not items:
         text = f'没有持仓在浮亏 {lines[0]}% 警示线外满 {AFTER_DAYS} 个估值日'
         if brief:
             text += f'（另有 {brief} 只不足 {AFTER_DAYS} 日）'
-        return row('B', '未触发', text, facts=facts)
+        return row('B', '未触发', text + note, facts=facts)
     counts = {a: sum(i['action'] == a for i in items) for a in ('减仓', '清仓', '未动', '加仓', '待核实')}
     kept = [i for i in items if i['action'] in ('未动', '加仓')]
     grew = [i for i in kept if i['up']]; added = [i for i in grew if i['action'] == '加仓']
@@ -275,7 +282,7 @@ def row_losses(result, w):
             start = f'账本首日已超 {i["first_line"]}% 警示线' if i['unknown'] else f'{i["start"][5:]} 跌破 {i["first_line"]}% 警示线'
             action = '未动' if i['action'] == '未动' else '加仓 ' + pp(i['net'])
             examples.append(f'{i["name"]}：{start}，之后{action}，浮亏由 {pct(i["first"])} 最深到 {pct(i["deepest"])}')
-    return row('B', verdict, text, outcome, facts=facts, examples=examples)
+    return row('B', verdict, text + note, outcome, facts=facts, examples=examples)
 
 
 def reverse_direction(trade):

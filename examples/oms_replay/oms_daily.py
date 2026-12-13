@@ -2,16 +2,18 @@
 import argparse
 import json
 import re
+import struct
 import sys
 import zipfile
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal as D, InvalidOperation
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import replay
 import render
+import xls_reader
 
 ROOT = Path(__file__).resolve().parents[2]
 FILES = {'hold': '各产品持仓.xlsx', 'fill': '成交查询.xlsx', 'asset': '资产查询.xlsx'}
@@ -19,6 +21,8 @@ NOTES = ['来源为 OMS 导出。仓位和现金占比均以当日总资产为�
          '近 60 个估值日高点回撤超过 10% 且最近三日逐日下跌提示组合风险。窗口和阈值均为试用参数。']
 NS = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
 ZERO = D(0)
+# docs/DATA_CONTRACT.md, “除权除息”: OMS rounds the daily percentage change to two decimals.
+EX_RIGHTS_FACTOR_TOLERANCE = D('0.001')
 TEXT = {
     'hold': '日期 产品 产品序号 单元 交易市场 证券代码 证券名称 币种 资产类别 证券类别'.split(),
     'fill': '发生日期 产品 产品序号 单元 交易市场 证券代码 证券名称 币种 证券类别 委托方向'.split(),
@@ -31,10 +35,64 @@ NUM = {
 }
 # Optional source columns for explanations and simulation. Never include identity columns.
 EXTRA = {
-    'hold': {'单元编号', '当前成本（全价人民币）', '当日买入均价', '当日卖出均价'},
+    'hold': {'单元编号', '当前成本（全价人民币）', '当日买入均价', '当日卖出均价', '停牌标志'},
     'fill': set(),
     'asset': {'净资产', '证券市值', '累计单位分红金额', '回购资产', '期初投入'},
 }
+
+
+class MissingRequiredColumns(ValueError):
+    def __init__(self, filename: str, columns: list[str]) -> None:
+        super().__init__('missing required columns in ' + filename)
+        self.filename = filename
+        self.columns = columns
+
+
+class WorkbookError(ValueError):
+    LABELS = {
+        'invalid': 'invalid workbook', 'version': 'unsupported xls version in',
+        'encrypted': 'encrypted workbook', 'sheets': 'expected one worksheet in',
+        'cell': 'unsupported cell in', 'security': 'security code is not text in',
+        'shared': 'invalid shared string in', 'non_finite': 'non finite numeric cell in',
+        'header_missing': 'missing workbook header in', 'header_layout': 'invalid header layout in',
+        'header_names': 'invalid header names in', 'cell_reference': 'invalid cell reference in',
+        'duplicate': 'both xlsx and xls for',
+    }
+
+    def __init__(self, filename: str, reason: str) -> None:
+        super().__init__(f'{self.LABELS[reason]} {filename}')
+        self.filename = filename
+        self.reason = reason
+
+
+class InvalidWorkbook(WorkbookError):
+    def __init__(self, filename: str) -> None:
+        super().__init__(filename, 'invalid')
+
+
+class MissingExportFiles(ValueError):
+    def __init__(self, filenames: list[str]) -> None:
+        super().__init__('missing ' + filenames[0])
+        self.filenames = filenames
+
+
+def export_files(folder: Path) -> dict[str, Path]:
+    found, missing = {}, []
+    for kind, filename in FILES.items():
+        xlsx = folder / filename
+        xls = xlsx.with_suffix('.xls')
+        if xlsx.is_file() and xls.is_file():
+            raise WorkbookError(xlsx.stem, 'duplicate')
+        elif xlsx.is_file():
+            found[kind] = xlsx
+        elif xls.is_file():
+            found[kind] = xls
+        else:
+            missing.append(filename)
+    if missing:
+        raise MissingExportFiles(missing)
+    else:
+        return found
 
 
 def require(ok, message):
@@ -78,37 +136,101 @@ def denominator_net(account):
     return net if net > 0 else assets
 
 
-def read_workbook(path, allowed):
-    """Retain only allowlisted cells; headers are retained verbatim for simulation."""
-    with zipfile.ZipFile(path) as book:
-        sheets = ET.fromstring(book.read('xl/workbook.xml')).find('m:sheets', NS)
-        require(sheets is not None and len(sheets) == 1, 'expected one worksheet')
-        sheet = sheets[0].get('name')
-        data = ET.fromstring(book.read('xl/worksheets/sheet1.xml')).find('m:sheetData', NS)
-    require(data is not None and len(data) > 0, 'missing workbook header')
+def read_workbook(path: Path, allowed: set[str]) -> xls_reader.Table:
+    try:
+        with path.open('rb') as source:
+            magic = source.read(8)
+            source.seek(0)
+            if magic.startswith(b'PK\x03\x04'):
+                with zipfile.ZipFile(source) as book:
+                    return read_xlsx(book, path.name, allowed)
+            elif magic == xls_reader.OLE_MAGIC:
+                return xls_reader.read_xls(source.read(), allowed)
+            else:
+                raise InvalidWorkbook(path.name)
+    except xls_reader.XlsReadError as error:
+        if error.reason == 'invalid':
+            raise InvalidWorkbook(path.name) from error
+        else:
+            raise WorkbookError(path.name, error.reason) from error
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, struct.error, UnicodeError) as error:
+        raise InvalidWorkbook(path.name) from error
 
-    def index(cell):
+
+def read_xlsx(book: zipfile.ZipFile, filename: str, allowed: set[str]) -> xls_reader.Table:
+    """Retain only allowlisted cells; headers are retained verbatim for simulation."""
+    sheets = ET.fromstring(book.read('xl/workbook.xml')).find('m:sheets', NS)
+    if sheets is None or len(sheets) != 1:
+        raise WorkbookError(filename, 'sheets')
+    else:
+        sheet = sheets[0].attrib['name']
+    sheet_data = ET.fromstring(book.read('xl/worksheets/sheet1.xml')).find('m:sheetData', NS)
+    if sheet_data is None or not len(sheet_data):
+        raise WorkbookError(filename, 'header_missing')
+    else:
+        lines = list(sheet_data)
+
+    def index(cell: ET.Element) -> int:
         match = re.fullmatch(r'([A-Z]+)[0-9]+', cell.get('r', ''))
-        require(match is not None, 'invalid cell reference')
+        if match is None:
+            raise WorkbookError(filename, 'cell_reference')
+        else:
+            column = match[1]
         n = 0
-        for ch in match[1]:
+        for ch in column:
             n = n * 26 + ord(ch) - 64
         return n - 1
 
-    def value(cell):
-        if cell.get('t') == 'inlineStr':
-            return ''.join(t.text or '' for t in cell.findall('.//m:t', NS))
-        v = cell.find('m:v', NS)
-        return v.text if v is not None else None
+    shared = None
 
-    head = {index(c): value(c) for c in data[0]}
-    require(head and set(head) == set(range(len(head))), 'invalid header layout')
-    header = [head[i] for i in range(len(head))]
-    require(all(isinstance(h, str) and h for h in header) and len(set(header)) == len(header), 'invalid header names')
+    def value(cell: ET.Element, column_name: str | None) -> str | None:
+        nonlocal shared
+        cell_type = cell.get('t')
+        v = cell.findtext('m:v', default=None, namespaces=NS)
+        if cell_type == 'inlineStr':
+            return ''.join(t.text or '' for t in cell.findall('.//m:t', NS))
+        elif cell_type == 's':
+            if shared is None:
+                try:
+                    table = ET.fromstring(book.read('xl/sharedStrings.xml'))
+                except (KeyError, ET.ParseError) as error:
+                    raise WorkbookError(filename, 'shared') from error
+                else:
+                    plain, rich = (f'{{{NS["m"]}}}{tag}' for tag in ('t', 'r'))
+                    shared = [''.join((segment.text or '') if segment.tag == plain else segment.findtext('m:t', '', NS)
+                                      for segment in entry if segment.tag in (plain, rich))
+                              for entry in table.findall('m:si', NS)]
+            else:
+                pass
+            try:
+                number = int(v) if v is not None and re.fullmatch(r'[+-]?[0-9]+', v.strip()) else -1
+            except ValueError as error:
+                raise WorkbookError(filename, 'shared') from error
+            else:
+                if 0 <= number < len(shared):
+                    return shared[number]
+                else:
+                    raise WorkbookError(filename, 'shared')
+        elif column_name == '证券代码' and v is not None:
+            raise WorkbookError(filename, 'security')
+        else:
+            return v if v != '' else None
+
+    cells = sorted(((index(cell), cell) for cell in lines[0]), key=lambda item: item[0])
+    if not cells or [col for col, _ in cells] != list(range(len(cells))):
+        raise WorkbookError(filename, 'header_layout')
+    else:
+        header = []
+    for _, cell in cells:
+        name = value(cell, None)
+        if not name or name in header or cell.get('t') not in ('inlineStr', 's'):
+            raise WorkbookError(filename, 'header_names')
+        else:
+            header.append(name)
     selected = {i: h for i, h in enumerate(header) if h in allowed}
     rows = []
-    for line in data[1:]:
-        row = {selected[index(c)]: value(c) for c in line if index(c) in selected}
+    for line in lines[1:]:
+        row = {name: value(c, name) for c in line if (name := selected.get(index(c))) is not None}
         if any(v is not None and v != '' for v in row.values()):
             rows.append(row)
     return sheet, header, rows
@@ -128,12 +250,15 @@ def output_guard(inputs, out):
 
 def load_input(folder):
     tables = {}
-    for kind, filename in FILES.items():
-        source = folder / filename
-        require(source.is_file(), 'missing ' + filename)
-        table = read_workbook(source, set(TEXT[kind] + NUM[kind]) | EXTRA[kind])
-        require(set(TEXT[kind] + NUM[kind]) <= set(table[1]), 'missing required columns in ' + filename)
-        tables[kind] = table
+    for kind, source in export_files(folder).items():
+        required = TEXT[kind] + NUM[kind]
+        table = read_workbook(source, set(required) | EXTRA[kind])
+        header = set(table[1])
+        missing = [column for column in required if column not in header]
+        if missing:
+            raise MissingRequiredColumns(source.name, missing)
+        else:
+            tables[kind] = table
     hold_days = {r['日期'] for r in tables['hold'][2]}
     fill_days = {r['发生日期'] for r in tables['fill'][2]}
     if not hold_days:
@@ -229,11 +354,19 @@ def build_product(exports, fid):
     asset_history(exports, fid, exports[-1]['day'])
     output, prior_pos, prior_rates, prior_alerts, segments = [], None, {}, {}, {}
     first_day = exports[0]['day']
+    previous_export_day = None
     for export in exports:
         day = export['day']
         accounts = asset_history(exports, fid, day)
         account = accounts[day]
         earlier = [d for d in sorted(accounts) if d < day]
+        # docs/DATA_CONTRACT.md「盈利保护高点的除权调整」uses the prior asset valuation day.
+        adjacent_exports = bool(earlier) and earlier[-1] == previous_export_day
+        # Same contract row: a weekday without a valuation is a mainland holiday when Hong Kong may trade.
+        mainland_holiday = bool(earlier) and any(
+            (date.fromisoformat(earlier[-1]) + timedelta(days=n)).weekday() < 5
+            for n in range(1, (date.fromisoformat(day) - date.fromisoformat(earlier[-1])).days)
+        )
         prior_account = accounts[earlier[-1]] if earlier else None
         previous_assets = denominator_assets(prior_account) if prior_account else None
         previous_net = denominator_net(prior_account) if prior_account else None
@@ -241,6 +374,8 @@ def build_product(exports, fid):
         dividend = account['单位分红金额'] != 0
         ret = pct(account['单位净值'] - prior_account['单位净值'], prior_account['单位净值']) if prior_account and not dividend else None
         raw_hold = [r for r in product_rows(export, 'hold', fid) if r.get('资产类别') == '股票资产']
+        # note (Y): docs/DATA_CONTRACT.md allows empty holdings when stock assets are zero.
+        require(raw_hold or account['股票资产'] <= ZERO, 'stock assets without holdings')
         raw_fills = [r for r in product_rows(export, 'fill', fid) if r.get('证券类别') == '股票']
         held = positions(numeric_rows(raw_hold, 'hold'))
         fills = numeric_rows(raw_fills, 'fill')
@@ -288,6 +423,11 @@ def build_product(exports, fid):
                 new_segment = s not in segments
                 if new_segment:
                     segments[s] = {'peak': None, 'armed': False, 'complete': opening == 0, 'cold_start': opening > 0}
+                else:
+                    hk_after_holiday = mainland_holiday and market_group(s.split('|')[0]) == '港股通'
+                    factor = prior_close / previous['最新价'] if adjacent_exports and not hk_after_holiday else 1
+                    peak = segments[s]['peak']
+                    segments[s]['peak'] = peak * factor if abs(factor - 1) > EX_RIGHTS_FACTOR_TOLERANCE else peak
                 seg = segments[s]
                 protection[s] = replay.protection_step(seg, close, rates[s])
                 protection[s]['cold_start'] = seg['cold_start']
@@ -304,13 +444,21 @@ def build_product(exports, fid):
             else:
                 qty = ZERO
                 opening = previous['持仓数量'] if previous else sell - buy
-                okay = opening > 0 and opening + buy - sell == 0 and (prior_pos is None or previous is not None)
+                # DATA_CONTRACT.md “核对”: zero opening quantity can reconcile through a full same-day round trip.
+                okay = opening + buy - sell == 0 and ((opening > 0 and (prior_pos is None or previous is not None))
+                                                       or (opening == 0 and buy > 0))
                 if previous_assets:
                     if previous and output:
                         prior_weights[s] = output[-1]['weights'][s]
+                    # DATA_CONTRACT.md “核对”: a zero opening quantity gives an exact zero prior weight.
+                    elif opening == 0:
+                        prior_weights[s] = ZERO
                     else:
                         prior_weights[s] = pct(sum((t['成交金额(RMB)'] for t in ts if t['委托方向'] == '卖出'), ZERO), previous_assets)
                         approx[s] = True
+                else:
+                    # note (Y): DATA_CONTRACT.md “核对” gives a verified round trip zero prior weight even without a prior valuation.
+                    prior_weights.update({s: ZERO} if okay and opening == 0 else {})
                 segments.pop(s, None)
             reconciled &= okay
             if ts:
@@ -353,6 +501,7 @@ def build_product(exports, fid):
                            closed=closed, reconciled=bool(reconciled), coverage='；'.join(gaps) or '完整',
                            partial_reason='当日分红' if dividend else '缺前一日账户估值', **state))
         prior_pos, prior_rates, prior_alerts = held, rates, alerts
+        previous_export_day = day
     return account['产品'], output
 
 

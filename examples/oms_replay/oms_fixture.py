@@ -1,8 +1,11 @@
 """Build a wholly fictional OMS export in the real three-file format. Every name, code and number here is invented."""
 import argparse
+from io import BytesIO
+import struct
 import zipfile
 from decimal import Decimal as D
 from pathlib import Path
+from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
 HEADERS = {
@@ -338,7 +341,11 @@ def write_xlsx(path, sheet, header, rows):
             return f'<c r="{ref}"/>'
         if isinstance(value, D):
             return f'<c r="{ref}"><v>{value}</v></c>'
-        return f'<c r="{ref}" t="inlineStr"><is><t>{escape(str(value))}</t></is></c>'
+        elif isinstance(value, float):
+            text = str(int(value)) if value.is_integer() and abs(value) <= 2**53 else repr(value)
+            return f'<c r="{ref}"><v>{text}</v></c>'
+        else:
+            return f'<c r="{ref}" t="inlineStr"><is><t>{escape(str(value))}</t></is></c>'
     lines = []
     for r, row in enumerate([{h: h for h in header}] + rows, 1):
         lines.append(f'<row r="{r}">' + ''.join(cell(c, r, row.get(h)) for c, h in enumerate(header)) + '</row>')
@@ -350,6 +357,161 @@ def write_xlsx(path, sheet, header, rows):
         z.writestr('xl/workbook.xml', f'<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{sheet}" sheetId="1" r:id="rId1"/></sheets></workbook>')
         z.writestr('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
         z.writestr('xl/worksheets/sheet1.xml', xml)
+
+
+def share_xlsx_cell(path: Path, ref: str, index: int, parts: tuple[str, str] | None) -> None:
+    """Replace one inline cell with a shared reference, with optional phonetic text."""
+    packaged = BytesIO(path.read_bytes())
+    sheet_name = 'xl/worksheets/sheet1.xml'
+    with zipfile.ZipFile(packaged) as source, zipfile.ZipFile(path, 'w') as target:
+        xml = ET.fromstring(source.read(sheet_name))
+        cell = xml.find(f'.//{{*}}c[@r="{ref}"]')
+        assert cell is not None and cell.get('t') == 'inlineStr', ref
+        cell[:] = []
+        cell.set('t', 's')
+        ET.SubElement(cell, xml.tag.removesuffix('worksheet') + 'v').text = str(index)
+        for entry in source.infolist():
+            target.writestr(entry, ET.tostring(xml) if entry.filename == sheet_name else source.read(entry))
+        if parts is not None:
+            ns = xml.tag.removesuffix('worksheet')
+            sst = ET.Element(ns + 'sst', {'count': '1', 'uniqueCount': '1'})
+            item = ET.SubElement(sst, ns + 'si')
+            for part in parts:
+                ET.SubElement(ET.SubElement(item, ns + 'r'), ns + 't').text = part
+            ET.SubElement(ET.SubElement(item, ns + 'rPh', {'sb': '0', 'eb': '1'}), ns + 't').text = '拼音不读取'
+            target.writestr('xl/sharedStrings.xml', ET.tostring(sst))
+        else:
+            pass
+
+
+def xls_record(kind: int, data: bytes = b'') -> bytes:
+    return struct.pack('<HH', kind, len(data)) + data
+
+
+def xls_container(stream: bytes) -> bytes:
+    """Build a 512-byte-sector CFB file, using mini sectors for small workbooks."""
+    end, free, fat_id, dif_id = 0xfffffffe, 0xffffffff, 0xfffffffd, 0xfffffffc
+
+    def entry(name: str, kind: int, child: int, start: int, size: int) -> bytes:
+        text = (name + '\0').encode('utf-16-le')
+        return (struct.pack('<64sHBBIII', text, len(text), kind, 1, free, free, child)
+                + b'\0' * 36 + struct.pack('<IQ', start, size))
+
+    if len(stream) < 4096:
+        mini_count = (len(stream) + 63) // 64
+        mini_fat = struct.pack('<128I', *range(1, mini_count), end, *([free] * (128 - mini_count)))
+        storage = stream.ljust(mini_count * 64, b'\0')
+        root_start, root_size, workbook_start = 1, len(storage), 0
+    else:
+        mini_fat = b''
+        storage = stream
+        root_start, root_size, workbook_start = end, 0, 1
+    blocks = (len(storage) + 511) // 512
+    mini_start = blocks + 1 if mini_fat else end
+    data_sectors = 1 + blocks + bool(mini_fat)
+    fat_count, difat_count = 1, 0
+    while fat_count * 128 < data_sectors + fat_count + difat_count:
+        fat_count += 1
+        difat_count = (max(0, fat_count - 109) + 126) // 127
+    fat_ids = list(range(data_sectors, data_sectors + fat_count))
+    difat_first = data_sectors + fat_count
+    fat = [end, *range(2, blocks + 1), end] + ([end] if mini_fat else [])
+    fat += [fat_id] * fat_count + [dif_id] * difat_count
+    fat_bytes = struct.pack(f'<{fat_count * 128}I', *fat, *([free] * (fat_count * 128 - len(fat))))
+    header = (bytes.fromhex('D0 CF 11 E0 A1 B1 1A E1') + b'\0' * 16
+              + struct.pack('<HHHHH', 0x003e, 3, 0xfffe, 9, 6) + b'\0' * 6
+              + struct.pack('<9I', 0, fat_count, 0, 0, 4096, mini_start, bool(mini_fat),
+                            difat_first if difat_count else end, difat_count)
+              + struct.pack('<109I', *fat_ids[:109], *([free] * max(0, 109 - fat_count))))
+    directory = entry('Root Entry', 5, 1, root_start, root_size) + entry('Workbook', 2, free, workbook_start, len(stream))
+    difat = bytearray()
+    for page in range(difat_count):
+        first = 109 + 127 * page
+        ids = fat_ids[first:first + 127]
+        next_sector = difat_first + page + 1 if page + 1 < difat_count else end
+        difat.extend(struct.pack('<128I', *ids, *([free] * (127 - len(ids))), next_sector))
+    return header + directory.ljust(512, b'\0') + storage.ljust(blocks * 512, b'\0') + mini_fat + fat_bytes + difat
+
+
+def write_xls(path: Path, sheet: str, header: list[str], rows: list[dict[str, str | float | None]], *,
+              overrides: dict[tuple[int, int], bytes] | None = None, version: int = 0x0600,
+              encrypted: bool = False, two_sheets: bool = False, padding: int = 0) -> None:
+    """Write synthetic BIFF records with controllable invalid inputs for the verifier."""
+    table = [[*header], *[[row.get(name) for name in header] for row in rows]]
+    strings = [value for record in table for value in record if isinstance(value, str) and value]
+    unique = dict.fromkeys(strings)
+    indices = {value: index for index, value in enumerate(unique)}
+    chunk = bytearray(struct.pack('<II', len(strings), len(unique)))
+    sst = bytearray()
+    kind = 0x00fc
+    for value in unique:
+        utf16 = value.encode('utf-16-le')
+        if value.startswith('ASCII跨段'):
+            # Split one string after five compressed characters, then switch to UTF-16.
+            chunk.extend(struct.pack('<HB', len(utf16) // 2, 0) + b'ASCII')
+            sst.extend(xls_record(kind, chunk))
+            chunk = bytearray(b'\x01' + utf16[10:])
+            kind = 0x003c
+        else:
+            chunk.extend(struct.pack('<HB', len(utf16) // 2, 1) + utf16)
+    sst.extend(xls_record(kind, chunk))
+
+    def bof(role: int) -> bytes:
+        return xls_record(0x0809, struct.pack('<HHHHII', version, role, 0x0dbb, 0x07cc, 0x41, 6))
+
+    def boundsheet(offset: int, name: str) -> bytes:
+        utf16 = name.encode('utf-16-le')
+        return xls_record(0x0085, struct.pack('<IBBBB', offset, 0, 0, len(utf16) // 2, 1) + utf16)
+
+    cells = bytearray(bof(0x0010))
+    replacements = overrides or {}
+    for row, record in enumerate(table):
+        rks = []
+
+        def flush_rks() -> None:
+            if len(rks) > 1:
+                first, last = rks[0][0], rks[-1][0]
+                body = b''.join(struct.pack('<HI', 0, stored) for _, stored in rks)
+                cells.extend(xls_record(0x00bd, struct.pack('<HH', row, first) + body + struct.pack('<H', last)))
+            elif rks:
+                col, stored = rks[0]
+                cells.extend(xls_record(0x027e, struct.pack('<HHHI', row, col, 0, stored)))
+            else:
+                return
+            rks.clear()
+
+        for col, value in enumerate(record):
+            key = (row, col)
+            if key not in replacements and isinstance(value, float) and value.is_integer() and -2**29 <= value < 2**29:
+                rks.append((col, (int(value) << 2 | 2) & 0xffffffff))
+            else:
+                flush_rks()
+                address = struct.pack('<HHH', row, col, 0)
+                if key in replacements:
+                    cells.extend(replacements[key])
+                elif isinstance(value, float):
+                    cells.extend(xls_record(0x0203, address + struct.pack('<d', value)))
+                elif isinstance(value, str) and value:
+                    cells.extend(xls_record(0x00fd, address + struct.pack('<I', indices[value])))
+                else:
+                    continue
+        flush_rks()
+    eof = xls_record(0x000a)
+    cells.extend(eof)
+    global_head = bof(0x0005) + xls_record(0x0022, b'\0\0')
+    global_tail = sst + eof
+    if encrypted:
+        global_head += xls_record(0x002f, b'\0' * 6)
+    else:
+        pass
+    sheet_offset = len(global_head) + len(boundsheet(0, sheet)) + len(global_tail)
+    if two_sheets:
+        sheet_offset += len(boundsheet(0, '合成二'))
+        sheet_records = boundsheet(sheet_offset, sheet) + boundsheet(sheet_offset + len(cells), '合成二')
+        cells.extend(bof(0x0010) + eof)
+    else:
+        sheet_records = boundsheet(sheet_offset, sheet)
+    path.write_bytes(xls_container(global_head + sheet_records + global_tail + cells + bytes(padding)))
 
 
 def position_rows(date, fid, items, total, net):
@@ -409,6 +571,7 @@ def asset_rows(dates):
             unit_growth = (nav / (prev['net'] / prev['shares']) - 1) * 100 if prev else D(0)
             net_growth = (a['net'] / prev['net'] - 1) * 100 if prev else D(0)
             rows.append({'日期': date, '产品': FUND[fid], '产品序号': fid, '总资产': a['total'], '净资产': a['net'], '现金资产': a['cash'], '证券市值': a['security'], '股票资产': a['stock'],
+                         '回购资产': D(0), '期初投入': a['shares'],
                          '产品份额': a['shares'], '单位净值': nav, '当日单位净值增长率(%)': unit_growth, '当日净值增长率(%)': net_growth, '单位分红金额': a['dividend'], '累计单位分红金额': a['dividend'],
                          '证券资产/总资产(%)': a['security'] * 100 / a['total'], '现金资产/总资产(%)': a['cash'] * 100 / a['total'], '产品代码': SENTINELS['产品代码'] + fid,
                          '产品编号': SENTINELS['产品编号'] + fid, '沪深T+0交收业务交易可用': 'NaN', '沪深T+1交收业务交易可用': 'NaN'})

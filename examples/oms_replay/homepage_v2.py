@@ -101,9 +101,16 @@ def raw_day(export, fid, prior):
                 okay &= h['期初数量']==prior.get(s,{}).get('持仓数量',ZERO)
         else:
             opening=prior.get(s,{}).get('持仓数量',ZERO) if prior is not None else sell-buy
-            okay=opening>0 and opening+buy-sell==0
+            # DATA_CONTRACT.md “核对”: a full round trip can end without a holding row.
+            okay=opening+buy-sell==0 and (opening>0 or (opening==0 and buy>0))
         verified[s]=bool(okay)
     return holds,dict(trades),verified
+
+
+def suspended_symbols(export: dict, fid: str) -> set[str]:
+    # DATA_CONTRACT.md, “停牌”: missing or blank flags count as tradable.
+    return {od.security(row) for row in od.product_rows(export, 'hold', fid)
+            if row['资产类别'] == '股票资产' and (row.get('停牌标志') or '').strip() not in ('', '正常交易')}
 
 
 def compounded(values):
@@ -145,9 +152,11 @@ def replay_exports(exports, receipts, as_of, fid, rules=None):
         export=source.get(day)
         if export:
             held,trades,verified=raw_day(export,fid,prior)
+            suspended = suspended_symbols(export, fid)
         else:
             held,trades,verified=None,None,{}
-        data=dict(date=day,account=account,facts=facts.get(day),held=held,trades=trades,verified=verified,
+            suspended = set()
+        data=dict(date=day,account=account,facts=facts.get(day),held=held,trades=trades,verified=verified,suspended=suspended,
                   fund=fund,coverage={'valuation':True,'holdings':held is not None,'trades':trades is not None,'quotes':held is not None},
                   states={},five_day={},streak={})
         securities=set(held or {})|set(price_windows)|{s for s,r in states if s!='fund' and states[s,r]['active']}
@@ -462,7 +471,7 @@ def classify_trade(t, close, previous_close, daily_change, fills=()):
         return
     if threshold is None:return
     if limit is not None and abs(daily_change)>limit+TRADE_LIMIT_TOLERANCE_PP:
-        t['skip_reason']='当日涨跌超出涨跌幅限制';return
+        t['skip_reason']='当日涨跌超出常规涨跌幅限制，如新股上市初期';return
     relative=(t['average']/previous_close-1)*100
     t['relative']=relative
     sign=1 if t['side']=='买入' else -1
@@ -483,6 +492,10 @@ def trade_facts(result):
         after=data['facts']['weights'].get(s,ZERO) if known_position(data,s) else None
         change=after-before if before is not None and after is not None else None
         okay=data['verified'].get(s,False) and all(not t['成交金额'] or t['成交金额(RMB)']>0 for t in ts)
+        # DATA_CONTRACT.md “核对”: equal bought and sold quantities distinguish a round trip from liquidation.
+        round_trip = (current is None and okay
+                      and sum(t['成交数量'] for t in ts if t['委托方向']=='买入')
+                      == sum(t['成交数量'] for t in ts if t['委托方向']=='卖出'))
         state_list=list((previous or {}).get('states',{}).get(s,{}).values())
         close=previous_close=daily_change=None
         ex_rights=False
@@ -506,7 +519,8 @@ def trade_facts(result):
             average=amount/qty
             deviation=(average/close-1)*100 if close is not None else None
             t=dict(symbol=s,name=ts[0]['证券名称'],side=side,closed=current is None and okay,
-                verified=okay,alerted=alerted,previous=previous['date'] if previous else None,
+                # DATA_CONTRACT.md “核对”: both directions share the security's round-trip result.
+                round_trip=round_trip,verified=okay,alerted=alerted,previous=previous['date'] if previous else None,
                 previous_states=state_list,before=before,after=after,change=change,
                 loss=data['facts']['loss_rates'].get(s) if current else prior.get('loss_rates',{}).get(s),
                 pp=od.pct(amount_rmb,od.denominator_assets(data['account']))*(1 if side=='买入' else -1),
@@ -739,11 +753,17 @@ def today_trades_text(view,result):
     ordered=sorted(view['trades'],key=lambda t:t.get('behavior') not in ('追涨','杀跌'))
     for t in ordered:
         if not t['verified']:
-            groups['待核实'].append(t['name']+' 成交待核实');briefs['待核实'].append(t['name']);continue
-        label='清仓' if t['closed'] and t['side']=='卖出' else t['side']
+            # DATA_CONTRACT.md “核对”: show each unverified direction once.
+            groups['待核实'].append(t['name']+' '+t['side']+'成交待核实');continue
+        # DATA_CONTRACT.md “核对”: a round-trip sale belongs under 卖出.
+        label='清仓' if t['closed'] and t['side']=='卖出' and not t.get('round_trip') else t['side']
         deviation=trade_annotation(t)
         if t['symbol'] in selected:
             text=t['name']+'（见重点持仓'+('，'+deviation if deviation else '')+'）'
+        # DATA_CONTRACT.md “核对”: report traded weight and the flat close for each direction.
+        elif t.get('round_trip'):
+            text=t['name']+' 今日'+t['side']+' '+fmt(t['pp'],' 个百分点',signed=True)+'，收盘未持有'
+            text+=('，'+deviation if deviation else '')
         else:
             if t['before'] is None:
                 text=t['name']+' 今日'+t['side']+' '+fmt(t['pp'],' 个百分点',signed=True)+('，收盘仓位 '+fmt(t['after']) if not t['closed'] else '')
@@ -1216,10 +1236,10 @@ def main():
         batch=run_all(args.ledger,args.as_of,args.out,index_dir=args.index_dir)
         print(f"V2 BATCH SUMMARY: pages={len(batch['outputs'])} failed={len(batch['errors'])}")
         for product,reason in batch['errors'].items():print(product+': '+reason)
-        return
+        return int(not batch['outputs'])
     folder=run(args.ledger,args.as_of,args.product,args.out,rules,index_dir=args.index_dir,points_file=args.points_file)
     print('V2 OUTPUT: '+str(folder))
 
 
 if __name__=='__main__':
-    main()
+    raise SystemExit(main())

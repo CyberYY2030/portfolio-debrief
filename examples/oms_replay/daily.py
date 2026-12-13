@@ -19,10 +19,10 @@ import oms_daily as od
 import render
 
 FORMAT = 'daily-ledger-v1'
-CODE = ('daily.py', 'oms_daily.py', 'render.py', 'replay.py')
+CODE = ('daily.py', 'oms_daily.py', 'xls_reader.py', 'render.py', 'replay.py')
 PRODUCT_ERRORS = (ValueError, InvalidOperation, OSError, KeyError, TypeError, ArithmeticError)
 RUN_ERRORS = PRODUCT_ERRORS + (zipfile.BadZipFile, ET.ParseError)
-LABEL = re.compile(r'[A-Za-z][A-Za-z ]*[A-Za-z](?: [一-鿿]+\.xlsx)?')
+LABEL = re.compile(r'(?:[A-Za-z][A-Za-z ]*[A-Za-z](?: [一-鿿]+\.xlsx?)?|both xlsx and xls for (?:各产品持仓|成交查询|资产查询))')
 
 
 def encoded(value):
@@ -38,7 +38,7 @@ def digest(content):
 
 
 def input_bytes(folder):
-    names = list(od.FILES.values())
+    names = [file.name for file in od.export_files(folder).values()]
     names += [n for n in ('SYNTHETIC.txt', 'SIMULATED.txt') if (folder / n).is_file()]
     return {n: (folder / n).read_bytes() for n in names}
 
@@ -81,9 +81,13 @@ def inspect_ledger(ledger):
             hashes = read_json(folder / 'SHA256.json')
             members = list(folder.iterdir())
             od.require(all(p.is_file() and not p.is_symlink() for p in members), 'invalid archive contents')
-            actual = {p.name: digest(p.read_bytes()) for p in members if p.name != 'SHA256.json'}
-            od.require(set(od.FILES.values()) <= set(actual), 'incomplete archived export')
-            od.require(actual == hashes, 'archived export hash mismatch')
+            try:
+                od.export_files(folder)
+            except od.MissingExportFiles as error:
+                raise ValueError('incomplete archived export') from error
+            else:
+                actual = {p.name: digest(p.read_bytes()) for p in members if p.name != 'SHA256.json'}
+                od.require(actual == hashes, 'archived export hash mismatch')
     return archives, records(ledger / 'days')
 
 
@@ -259,6 +263,9 @@ def csv_inputs(exports, product, day):
             if not od.is_total(row) and row['日期'] <= day:
                 if row['日期'] == day and export is exports[-1]:
                     od.require(row.get('净资产') not in (None, ''), 'missing current net assets')
+                    # docs/DATA_CONTRACT.md (期初资产) requires current asset inputs for the holdings CSV.
+                    od.require(row.get('回购资产') not in (None, ''), 'missing current repo assets')
+                    od.require(row.get('期初投入') not in (None, ''), 'missing current opening investment')
                 assets[row['日期']] = numeric(row, (
                     '单位净值', '单位分红金额', '现金资产', '回购资产', '期初投入', '总资产', '净资产'))
     current = assets[day]
@@ -269,8 +276,6 @@ def csv_inputs(exports, product, day):
 def run(source, ledger):
     od.output_guard([source], ledger)
     archives, days = inspect_ledger(ledger)
-    for filename in od.FILES.values():
-        od.require((source / filename).is_file(), 'missing ' + filename)
     raw = input_bytes(source)
     today = od.load_input(source)
     day = today['day']
@@ -364,9 +369,10 @@ def main():
         args = parser.parse_args()
         result = run(args.input, args.ledger)
     except RUN_ERRORS as err:
-        # Labels written by require() name the cause; other errors may carry paths, keys or cell values, so only their class is shown.
+        # Safe validation labels name the cause; other errors may carry paths, keys or cell values.
         message = str(err)
-        label = message if type(err) is ValueError and LABEL.fullmatch(message) else type(err).__name__
+        safe = type(err) is ValueError or isinstance(err, (od.MissingRequiredColumns, od.WorkbookError, od.MissingExportFiles))
+        label = message if safe and LABEL.fullmatch(message) else type(err).__name__
         print(f'REJECTED: {label}', file=sys.stderr)
         print('SUMMARY: status=rejected')
         return 1

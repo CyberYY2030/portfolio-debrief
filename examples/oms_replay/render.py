@@ -149,7 +149,12 @@ def changes(row):
     parts = []
     for s in moved[:CHANGE_CAP]:
         before, now = prior.get(s), weights.get(s)
-        left = f'{p2(before)}%' if before is not None else '0' if kinds[s]=='新开' else '仓位待补'
+        # docs/DATA_CONTRACT.md “核对” specifies the closing position for a verified round trip.
+        if kinds[s] == '新开' and s not in row['quantities'] and row['changes_verified'].get(s):
+            parts.append(f'{nm(row, s)} 0 → 0（当日买入又全部卖出，收盘未持有）')
+            continue
+        else:
+            left = f'{p2(before)}%' if before is not None else '0' if kinds[s]=='新开' else '仓位待补'
         if before is not None and row.get('approx_prior', {}).get(s):
             left = '约 ' + left
         right = f'{p2(now)}%' if now is not None else '0' if kinds[s]=='清仓' else '仓位待补'
